@@ -1,0 +1,57 @@
+# Leave Now - local Kafka for development (single node, KRaft mode, no ZooKeeper)
+#   Start:        docker compose up -d
+#   Start + UI:   docker compose --profile ui up -d     (web UI on http://localhost:8080)
+#   Stop:         docker compose stop                   (keeps messages)
+#   Remove all:   docker compose down                   (deletes messages)
+
+services:
+  kafka:
+    image: apache/kafka:4.3.2          # pinned version = reproducible setup
+    container_name: leave-now-kafka
+    ports:
+      - "127.0.0.1:9092:9092"          # only reachable from this PC, not your network
+    environment:
+      # One process plays both roles: broker (stores messages) + controller (manages metadata)
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+      # Two doors into Kafka:
+      #   HOST   -> your Python code on Windows connects to 127.0.0.1:9092
+      #             (not "localhost": on Windows that tries IPv6 ::1 first and stalls)
+      #   DOCKER -> other containers (the web UI) connect to kafka:29092
+      KAFKA_LISTENERS: HOST://0.0.0.0:9092,DOCKER://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://127.0.0.1:9092,DOCKER://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,HOST:PLAINTEXT,DOCKER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: DOCKER
+
+      # Single node -> nothing can be replicated, so every replication factor is 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 1
+
+      # Topics must be created on purpose - a typo in a topic name fails loudly
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  # Optional web UI to browse topics and messages. Only starts with: --profile ui
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest
+    container_name: leave-now-kafka-ui
+    profiles: ["ui"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: leave-now-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    depends_on:
+      kafka:
+        condition: service_healthy

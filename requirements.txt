@@ -1,0 +1,11 @@
+# Kafka client (producers + consumers)
+confluent-kafka>=2.16,<3
+# Reads settings from .env
+python-dotenv>=1.2,<2
+# Time-zone database. Windows has none built in, so Python's zoneinfo needs this
+# to understand names like "Africa/Casablanca".
+tzdata>=2026.1
+# Tests
+pytest>=8
+# User interface
+streamlit>=1.65,<2

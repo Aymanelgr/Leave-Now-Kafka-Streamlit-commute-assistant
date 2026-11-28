@@ -1,0 +1,32 @@
+{
+  "_help": "Copy to data/my_events.json (private, not committed). Times are local (APP_TIMEZONE). destination_lat/lon are optional; add them for real ORS travel times (car/walk/bike). Then: python -m leave_now.manual_events",
+  "events": [
+    {
+      "id": "class-monday",
+      "title": "Class",
+      "start": "2026-11-30T09:00",
+      "mode": "car",
+      "destination": "EMSI Marrakech",
+      "destination_lat": null,
+      "destination_lon": null,
+      "usual_travel_minutes": 25
+    },
+    {
+      "id": "gym",
+      "title": "Gym",
+      "start": "2026-11-30T18:30",
+      "mode": "walk",
+      "destination": "Gym",
+      "usual_travel_minutes": 12
+    },
+    {
+      "id": "dentist",
+      "title": "Appointment",
+      "start": "2026-12-01T11:00",
+      "mode": "bus",
+      "destination": "Clinic",
+      "usual_travel_minutes": 30,
+      "cancelled": false
+    }
+  ]
+}
