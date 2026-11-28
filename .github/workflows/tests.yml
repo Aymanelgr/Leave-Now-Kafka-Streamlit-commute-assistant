@@ -1,0 +1,21 @@
+# CI pipeline: on every push / pull request, install the project and run the test suite.
+# The tests need no Kafka, no Docker and no API key (Kafka-free engine tests, fake ORS server).
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run tests
+        run: python -m pytest -q

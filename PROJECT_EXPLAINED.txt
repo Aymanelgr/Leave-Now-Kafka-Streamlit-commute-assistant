@@ -1,0 +1,575 @@
+==========================================================================================
+  LEAVE NOW - THE WHOLE PROJECT EXPLAINED
+  Kafka + Streamlit commute assistant  -  Ayman's study notes
+==========================================================================================
+
+HOW TO READ THIS
+  Part 1 is the big picture. Parts 2-9 go piece by piece. Part 10 follows ONE event
+  through the whole system. Parts 11-14 are the problems we hit, how to run it, the tests
+  and the limits. Part 15 is a glossary. Part 16 has likely jury questions with answers.
+
+
+------------------------------------------------------------------------------------------
+PART 1 - WHAT THE APP DOES, IN ONE MINUTE
+------------------------------------------------------------------------------------------
+
+The question it answers:  "When must I leave, and am I going to be late?"
+
+The core formula:
+
+      leave_by = event_start - travel_time - safety_buffer
+
+  Example: class at 09:00, trip takes 20 min, buffer 10 min
+           -> leave by 08:30.
+
+Four possible answers (statuses):
+
+  ON TIME     it is earlier than 08:30                      -> "20 min to spare"
+  AT RISK     it is 08:30 or later, but you still arrive
+              before 09:00 (you are eating your buffer)     -> "leave now"
+  LATE        even leaving right now you arrive after 09:00 -> "you arrive 09:05"
+  CAN'T TELL  no destination / no travel time / cancelled   -> says what is missing
+
+Every answer comes with:
+  - the REASONS (in words, e.g. "Travel 20 min + 15 min delay + 10 min buffer")
+  - a DATA LABEL saying how much to trust the numbers (simulated / scheduled / estimated / live)
+
+The difficult part is not the formula. It is that the data CHANGES (delays, traffic, time
+passing), can be MISSING, can be OLD, and comes from DIFFERENT sources. That is why the
+project uses an event stream (Kafka).
+
+
+------------------------------------------------------------------------------------------
+PART 2 - THE BIG PICTURE (ARCHITECTURE)
+------------------------------------------------------------------------------------------
+
+  PRODUCERS (write)              KAFKA (the logbook)          CONSUMERS (read)
+
+  Simulator ------------+                                  +--> Route poller --> OpenRouteService
+  (fake scenarios)      |      [calendar-events] ----------+         |  (HTTPS, travel time)
+                        +--->  [route-estimates] <-----------------+
+  Your events ----------+      [commute-updates]
+  (my_events.json)             [commute-alerts]  <---+
+                                        |            |
+                                        +--> Decision engine --> SQLite --> Streamlit UI
+                                             (rules.py)         (latest     (read-only,
+                                                                 decision)   every 10 s)
+
+Five kinds of pieces:
+
+  1. PRODUCERS write messages into Kafka:
+       - simulator.py       fake but clearly labeled scenarios (for demos/tests)
+       - manual_events.py   your real events from a private file
+       - route_poller.py    real travel times from OpenRouteService
+  2. KAFKA stores the messages in named, ordered logs called TOPICS.
+  3. The DECISION ENGINE (engine.py + rules.py) reads the topics and decides.
+  4. SQLITE stores the latest decision for each event.
+  5. The STREAMLIT UI only reads SQLite and shows the result.
+
+Why the UI does NOT read Kafka:
+  Streamlit re-runs the whole script every time the page refreshes. If it consumed Kafka,
+  every refresh could steal, skip or re-read messages unpredictably. So one stable process
+  (the engine) consumes and the UI reads a simple table. Clean separation.
+
+
+------------------------------------------------------------------------------------------
+PART 3 - KAFKA EXPLAINED WITH THIS PROJECT
+------------------------------------------------------------------------------------------
+
+Think of Kafka as a SHARED NOTEBOOK split into sections.
+
+  BROKER     the Kafka server that stores the messages. We run ONE, in Docker
+             (container "leave-now-kafka"). Real companies run several for safety.
+
+  TOPIC      a named section of the notebook. We have 4:
+               calendar-events   "there is an event at 09:00 at EMSI, by car"
+               route-estimates   "the trip takes 18 min, measured at 08:12"
+               commute-updates   "bus delayed 15 min" / "cancelled" / "cleared"
+               commute-alerts    "event X is now AT RISK because ..."
+
+  MESSAGE    one entry: a KEY (we use the event id) + a VALUE (our JSON).
+
+  OFFSET     the line number of a message inside a topic (0, 1, 2, ...).
+
+  PRODUCER   a program that appends messages to a topic.
+
+  CONSUMER   a program that reads messages in order and remembers its position (offset).
+
+  CONSUMER GROUP
+             a name shared by consumers that work together. Different groups are
+             INDEPENDENT: each group receives EVERY message.
+               - group "leave-now-engine"       -> the decision engine
+               - group "leave-now-route-poller" -> the route poller
+             Both read calendar-events, neither takes anything away from the other.
+             That is why adding real travel times required ZERO change to the engine.
+
+  PARTITION  a topic can be split for scale. We use 1 partition per topic (enough for one user).
+             Messages with the SAME KEY always go to the same partition and stay IN ORDER:
+             an event always arrives before its delay update.
+
+  RETENTION  Kafka keeps messages for a while (default 7 days) even after they are read.
+             That allows REPLAY: re-reading history.
+
+  KRaft      Kafka now manages its own metadata. No separate ZooKeeper service needed,
+             so one container is the whole setup.
+
+WHY KAFKA HELPS HERE (the 4 arguments to remember):
+  1. DECOUPLING   producers and consumers don't know each other. We swapped fake data for
+                  real data without touching the decision logic.
+  2. INDEPENDENT READERS (consumer groups)  engine and route poller both read the same events.
+  3. REPLAY       after a crash/restart, the engine re-reads the log and rebuilds its memory.
+                  The log is the "source of truth".
+  4. ORDERING     per event (same key -> same partition -> in order).
+
+Honest note: one Python script could also do this app for one user. Kafka is justified by
+the learning goal and by the architecture's ability to grow (more sources, more consumers,
+notifications) without rewriting what exists.
+
+
+------------------------------------------------------------------------------------------
+PART 4 - THE MESSAGES (schemas.py)
+------------------------------------------------------------------------------------------
+
+Every message = ENVELOPE (who, when, how trustworthy) + PAYLOAD (the data).
+
+  {
+    "schema_version": 1,                  <- lets the format evolve later
+    "message_type":   "calendar_event",
+    "message_id":     "e7a5...-uuid",     <- unique id of this message
+    "produced_at":    "2026-11-27T23:25:51+00:00",
+    "source":         "simulator",        <- or "manual", "openrouteservice", "engine"
+    "data_quality":   "simulated",        <- simulated | scheduled | estimated | live
+    "scenario":       "demo",             <- simulator only
+    "payload": { ... }
+  }
+
+The 4 payloads:
+
+  CalendarEvent   event_id, title (short), start_time, timezone, travel_mode,
+                  destination_label, destination_lat/lon (optional), status
+  RouteEstimate   event_id, travel_mode, travel_time_seconds, observed_at, distance_meters
+  CommuteUpdate   event_id, kind (delay|traffic|cancellation|cleared), observed_at,
+                  extra_delay_seconds, description
+  CommuteAlert    event_id, status, decided_at, reasons[], leave_by, eta
+
+Design rules (each one prevents a classic bug):
+  - Every time has a time zone offset. A time like "09:00" with no zone is REJECTED.
+    (Times without zones are the #1 cause of "the alert fired one hour early".)
+  - Time zones are NAMES ("Africa/Casablanca"), never fixed offsets ("+01:00"), because
+    Morocco's offset changes (Ramadan). The tzdata package knows the real rules.
+  - Durations are whole SECONDS -> no minutes/seconds confusion.
+  - data_quality travels with every message -> the UI can be honest about the source.
+  - Malformed messages raise SchemaError -> the consumer logs and SKIPS them, never crashes.
+    Examples rejected: not JSON, newer schema_version, missing field, unknown time zone,
+    latitude without longitude, travel time 0, unknown travel mode.
+
+
+------------------------------------------------------------------------------------------
+PART 5 - THE PRODUCERS
+------------------------------------------------------------------------------------------
+
+5.1 SIMULATOR (simulator.py)
+  Publishes 5 scenarios, all labeled "simulated", times relative to NOW:
+
+    normal            event in 60 min, car, 20 min trip         -> ON TIME (30 min spare)
+    delay_at_risk     event in 40 min, bus, 20 min + 15 delay   -> AT RISK (needs 45, has 40)
+    missing_location  no destination                            -> CAN'T TELL
+    stale_update      estimate measured 40 min ago              -> AT RISK (stale data)
+    bus_cancelled     bus cancelled                             -> AT RISK (no route invented)
+
+  Technical points:
+    - Kafka KEY = event id (ordering per event).
+    - "acks=all" + delivery callback: Kafka confirms each message; flush() waits.
+    - message.timeout.ms = 10 s: if Kafka is down, fail clearly instead of hanging.
+    - --dry-run prints the messages without Kafka.
+
+5.2 YOUR EVENTS (manual_events.py)
+  You write data/my_events.json (private, ignored by git):
+     { "id": "class-monday", "title": "Class", "start": "2026-11-30T09:00",
+       "mode": "car", "destination": "EMSI Marrakech", "usual_travel_minutes": 25 }
+  - Local time without zone -> the script attaches Africa/Casablanca itself.
+  - A time that does not exist (clock jumped forward that night) is rejected.
+  - Same id = the event is UPDATED, not duplicated. "cancelled": true cancels it.
+  - Your usual travel time is published as data_quality = "scheduled" (a fixed number
+    you chose, not a measurement) -> it never counts as stale.
+  - Optional destination_lat/lon -> needed for real routing.
+
+5.3 ROUTE POLLER (route_poller.py + connectors/ors.py)
+  A consumer AND a producer:
+    reads calendar-events  ->  asks OpenRouteService  ->  writes route-estimates
+  Rules:
+    - only confirmed, non-simulated events, with coordinates, starting in the next 6 h
+    - only car / walk / bike (OpenRouteService has no public transport routing)
+    - refresh each event every 10 min (less than the 15 min "stale" limit)
+    - max 1 request every 2 s (free plan: 2000/day, 40/min); pause 2 min after HTTP 429
+  API details:
+    - address: https://api.heigit.org/openrouteservice/v2/directions/{profile}/json
+      (the old api.openrouteservice.org was shut down on 2026-11-24 -> answers 410)
+    - profiles: driving-car, foot-walking, cycling-regular
+    - key in the "Authorization" HEADER (never in the URL, never in logs)
+    - coordinates sent as [longitude, latitude]  <- reversed vs maps, easy bug, tested
+    - we read routes[0].summary.duration (seconds) and .distance (meters)
+  Errors become clear "kinds":
+    401/403/410 -> auth (stop with a clear message)   429 -> rate_limit (pause)
+    400/404 -> no_route (check coordinates)            5xx / network -> temporary (retry later)
+    malformed answer -> bad_response
+  A failure never crashes anything: the estimate just gets old, and the engine/UI say "stale".
+
+
+------------------------------------------------------------------------------------------
+PART 6 - THE DECISION ENGINE (engine.py)
+------------------------------------------------------------------------------------------
+
+The engine is a loop:
+
+   forever:
+     read one message (wait max 1 s)
+       -> decode + validate (bad message? log + skip)
+       -> update memory for that event, mark it "dirty"
+     if no message came (quiet moment) and some events are dirty:
+       -> decide once per dirty event                     <- DEBOUNCE
+     every 30 s:
+       -> re-decide ALL upcoming events                    <- TIME PASSING
+
+What it keeps in memory per event:
+  - the latest version of the event (a newer message replaces the older one)
+  - the latest estimate (the one with the newest observed_at; older ones arriving late are ignored)
+  - all updates (delays, cancellations, "cleared")
+
+Important behaviours:
+
+  REPLAY AT START-UP
+    The engine always re-reads the topics FROM THE BEGINNING when it starts.
+    So a crash loses nothing: memory is rebuilt from Kafka.
+
+  NO DUPLICATE ALERTS
+    An alert is published to commute-alerts ONLY when the status changes.
+    The last alerted status is stored in SQLite -> it survives restarts. Replaying the log
+    after a restart sends ZERO repeat alerts (tested).
+
+  DEBOUNCE (the bug a test caught)
+    An event and its estimate arrive a fraction of a second apart. Deciding after EACH message
+    produced "CAN'T TELL - no estimate yet" then immediately "ON TIME" = 2 alerts, and more
+    on every restart. Fix: collect the burst, decide when it goes quiet.
+
+  TIME PASSING
+    At 08:30 an event becomes AT RISK even if no new message arrives. That is why everything
+    is re-decided every 30 s.
+
+  CLEAN-UP
+    Events that started more than 1 h ago are no longer re-evaluated; rows are deleted from
+    SQLite 24 h after the event start.
+
+  DEMO MODE
+    --simulated-only  ignores real events (keeps personal data off screen)
+    --since now       ignores messages produced before the demo started
+
+
+------------------------------------------------------------------------------------------
+PART 7 - THE DECISION RULES (rules.py)  -  the heart of the app
+------------------------------------------------------------------------------------------
+
+rules.decide() is a PURE FUNCTION: no Kafka, no database, no clock. "now" is passed in.
+=> same input, same output, always. That is what makes it testable.
+
+The checks, in order (stop at the first that applies):
+
+  STEP 1 - REFUSE TO GUESS
+    event cancelled                -> CAN'T TELL "Event was cancelled"
+    event already started          -> LATE       "Event already started at 09:00"
+    no destination                 -> CAN'T TELL "Destination is missing"
+    no travel estimate             -> CAN'T TELL "No travel estimate received yet"
+
+  STEP 2 - FRESHNESS
+    age = now - estimate.observed_at
+    stale if age > 15 min  (EXCEPT "scheduled" times: your usual time can't go stale)
+
+  STEP 3 - DISRUPTIONS
+    only updates AFTER the last "cleared" count
+    cancellation   -> AT RISK, "No alternative route available" (we never invent a route)
+    delay/traffic  -> LATEST WINS: a new "+5 min" REPLACES an old "+10 min" (no double counting)
+
+  STEP 4 - THE CORE RULE
+    travel   = estimate + active delay
+    leave_by = start - travel - buffer
+    eta      = now + travel            (arrival if you leave right now)
+      eta > start        -> LATE
+      now >= leave_by    -> AT RISK
+      otherwise          -> ON TIME
+
+    Worked example: start 09:00, travel 20, buffer 10 -> leave_by 08:30
+      now 08:10 -> ON TIME, 20 min to spare
+      now 08:33 -> AT RISK, 3 min past leave-by, arrival 08:53
+      now 08:45 -> LATE, arrival 09:05
+
+  STEP 5 - STALE DATA CAN'T SAY "ON TIME"
+    stale + ON TIME -> AT RISK "Can't confirm you're on time with stale data"
+    (for a "don't be late" app, the safer mistake)
+
+  STEP 6 - ANTI-FLICKER (hysteresis)
+    once AT RISK, you need 3+ min of margin before going back to ON TIME,
+    so a 1-minute improvement doesn't make the status bounce.
+
+THE DAYLIGHT-SAVING TRAP (why all math is done in UTC)
+  In Python, "03:30 Paris minus 1 hour" gives 02:30 (wall-clock math). On the night clocks
+  jump 02:00 -> 03:00, 02:30 NEVER EXISTED. Converting to UTC first gives the true answer
+  (01:30 local). A test proves it on the real 2026-03-29 change. It matters in Morocco too,
+  because the offset changes around Ramadan.
+
+
+------------------------------------------------------------------------------------------
+PART 8 - STORAGE (store.py) AND THE UI (ui/app.py)
+------------------------------------------------------------------------------------------
+
+SQLITE (data/leave_now.db)
+  table events     : event_id, title, start_time, timezone, travel_mode,
+                     destination_label, has_location, event_status, data_quality, updated_at
+  table decisions  : event_id, status, reasons (JSON), leave_by, eta, travel_seconds,
+                     margin_seconds, data_quality, estimate_age_seconds, is_stale,
+                     decided_at, last_alert_status, last_alert_at
+  - NO coordinates stored. Rows deleted 24 h after the event.
+  - WAL mode: the UI can read while the engine writes.
+  - "UPSERT" (insert or update): one row per event, always the latest.
+
+STREAMLIT UI
+  - Opens SQLite with PRAGMA query_only=ON -> it physically cannot write.
+  - st.fragment(run_every="10s") -> the dashboard refreshes itself.
+  - Shows: next event + destination, mode, status box with reasons, leave-by, arrival if you
+    leave now, travel time, data label, estimate age (marked "stale" past 15 min), other events.
+  - Demo banner if anything shown is simulated.
+  - Watchdog: if the engine hasn't updated for 2 min -> red "is the engine running?" banner,
+    so the screen never silently shows old information as current.
+  - Estimate age shown = age at decision time + time since that decision (keeps growing).
+
+
+------------------------------------------------------------------------------------------
+PART 9 - HONESTY & PRIVACY
+------------------------------------------------------------------------------------------
+
+DATA LABELS
+  simulated  demo data, not real                         (simulator)
+  scheduled  your usual / timetable time, no live info   (your events, bus)
+  estimated  routing engine, no live traffic             (OpenRouteService)
+  live       real-time conditions                        (not used yet)
+  Why: Marrakech has no public bus feed (operator changed ALSA -> Supratours, Dec 2025),
+  so the app never pretends bus or traffic data is live.
+
+PRIVACY
+  - Origin typed once in .env, never tracked.
+  - .env, data/ (your events, databases, logs) are in .gitignore -> never on GitHub.
+  - Logs show event ids and statuses, never titles, coordinates or keys.
+  - Demo shows only simulated events.
+
+
+------------------------------------------------------------------------------------------
+PART 10 - THE PIPELINE: ONE EVENT'S JOURNEY, STEP BY STEP
+------------------------------------------------------------------------------------------
+
+Scenario: "Class 09:00 at EMSI by car", usual 25 min, coordinates given. Buffer 10 min.
+
+ 07:00  You run: python -m leave_now.manual_events
+        -> calendar-events  : CalendarEvent manual-class (key = manual-class), quality=scheduled
+        -> route-estimates  : RouteEstimate 25 min, observed 07:00, quality=scheduled
+
+ 07:00  ENGINE receives both (burst), waits for quiet, decides once:
+          travel 25, leave_by = 09:00 - 25 - 10 = 08:25 -> ON TIME, 85 min to spare
+        -> SQLite row updated; status changed (none -> on_time) -> commute-alerts message
+        -> engine prints: [SCHEDULED] ALERT manual-class: ON_TIME - ...
+
+ 07:00  ROUTE POLLER (other consumer group) receives the same calendar event.
+        Event starts within 6 h, car, has coordinates -> due.
+        -> HTTPS POST to api.heigit.org ... driving-car -> 18 min, 7.5 km
+        -> route-estimates : RouteEstimate 18 min, observed 07:00:05, quality=estimated
+
+ 07:00  ENGINE receives the newer estimate (newer observed_at wins):
+          leave_by = 09:00 - 18 - 10 = 08:32 -> still ON TIME -> no new alert (no status change)
+        UI now shows the "Estimated - routing, no live traffic" label.
+
+ 07:10, 07:20, ...  Poller refreshes every 10 min -> estimate never older than 15 min.
+
+ Every 30 s  ENGINE re-decides (time passes, margin shrinks: 85, 84, 83 ... min).
+
+ 08:32  now >= leave_by -> AT RISK "Past your leave-by time by 0 min - leave now"
+        status changed -> ONE new alert. The UI box turns orange within 10 s.
+
+ 08:43  eta = 08:43 + 18 = 09:01 > 09:00 -> LATE. One more alert.
+
+ 10:00  more than 1 h after start -> no longer re-evaluated.
+ Next day 09:00  row deleted from SQLite (24 h retention).
+
+ If the engine crashes at 08:00 and you restart it:
+   it re-reads the topics, rebuilds memory, decides ON TIME again, sees in SQLite that
+   ON TIME was already alerted -> sends nothing. No duplicate.
+
+ If the internet drops at 07:30:
+   no new estimate; at 07:45 the last one is older than 15 min -> "stale" ->
+   ON TIME is downgraded to AT RISK "Can't confirm you're on time with stale data".
+
+
+------------------------------------------------------------------------------------------
+PART 11 - PROBLEMS WE HIT AND HOW WE FIXED THEM (good interview material)
+------------------------------------------------------------------------------------------
+
+ 1. "localhost" on Windows
+    Symptom: peek read 0 messages, errors "Connect to ipv6#[::1]:9092 failed".
+    Cause: Windows tries IPv6 (::1) first; Docker only opened IPv4 (127.0.0.1).
+           AND Kafka ADVERTISES an address that clients reconnect to.
+    Fix: 127.0.0.1 in BOTH the bootstrap address (.env) and the advertised listener (compose).
+    Lesson: the address the client uses AND the address Kafka advertises must both be
+            reachable from the client.
+
+ 2. Flickering duplicate alerts (caught by a test)
+    Cause: deciding after every single message.  Fix: debounce.
+
+ 3. OpenRouteService moved
+    Symptom: HTTP 410 Gone from api.openrouteservice.org.
+    Fix: new base URL api.heigit.org/openrouteservice, configurable via ORS_BASE_URL,
+         410 handled as a clear stop, a test makes sure the old host never comes back.
+
+ 4. Morocco's time-zone offset
+    The tz database put Casablanca at UTC+00:00 on our test date. Hardcoding "+01:00"
+    would have made every leave-by wrong by one hour. Using the zone NAME avoided it.
+
+ 5. Windows has no time-zone database -> added the "tzdata" package.
+
+
+------------------------------------------------------------------------------------------
+PART 12 - HOW TO RUN
+------------------------------------------------------------------------------------------
+
+ One time:
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   pip install -r requirements.txt
+   Copy-Item .env.example .env          (then fill ORS_API_KEY, ORIGIN_LAT, ORIGIN_LON)
+   docker compose up -d
+   python -m leave_now.setup_topics
+
+ Demo (no personal data):     python -m leave_now.demo
+ Daily use (3 windows):       python -m leave_now.engine
+                              streamlit run ui/app.py           -> http://localhost:8501
+                              python -m leave_now.route_poller  (optional)
+ Your events:                 edit data\my_events.json, then python -m leave_now.manual_events
+ Debug (read all messages):   python -m leave_now.peek
+ Kafka web UI (optional):     docker compose --profile ui up -d -> http://localhost:8080
+ Stop Kafka:                  docker compose stop   (down = also deletes the messages)
+ Tests:                       python -m pytest -q
+ Save to GitHub:              git add .  /  git commit -m "..."  /  git push
+
+
+------------------------------------------------------------------------------------------
+PART 13 - TESTS AND THE CI PIPELINE
+------------------------------------------------------------------------------------------
+
+ 51 automated tests (pytest), all runnable WITHOUT Kafka, Docker or an API key:
+   test_rules.py          the decision rules: boundaries, delays, stale, cancellation,
+                          anti-flicker, daylight-saving night, naive time rejected
+   test_engine.py         engine without Kafka: each scenario's status, one alert per event,
+                          no duplicates on re-evaluation or restart, time passing,
+                          24 h purge, demo filters
+   test_manual_events.py  your file: local time, non-existent time, bad input messages
+   test_ors.py            fake HTTP server: lon/lat order, key only in header,
+                          401/403/404/410/429/5xx/network, malformed answers, poller selection
+
+ Why it's possible: the logic is separated from the infrastructure (pure functions,
+ Engine class without Kafka, injectable HTTP "opener").
+
+ CI PIPELINE (.github/workflows/tests.yml) = GitHub Actions
+   On every push / pull request GitHub starts a fresh Linux machine and runs:
+     checkout -> Python 3.12 -> pip install -r requirements.txt -> python -m pytest -q
+   Green badge in the README = all tests pass on a clean machine, not just on your PC.
+
+ Demo with automatic checks: python -m leave_now.demo prints PASS/FAIL per scenario.
+
+
+------------------------------------------------------------------------------------------
+PART 14 - LIMITS AND NEXT STEPS
+------------------------------------------------------------------------------------------
+
+ Limits (say them yourself before the jury does):
+   - no live traffic (Google Routes with traffic needs a billing account)
+   - no live bus data for Marrakech (no public feed)
+   - one user, one broker, local only
+ Next steps:
+   - Google Calendar, read-only OAuth (replace the JSON file)
+   - desktop/browser notification when an alert hits AT RISK (a new consumer of commute-alerts:
+     again, no change needed to the engine)
+   - live traffic source if billing is acceptable
+
+
+------------------------------------------------------------------------------------------
+PART 15 - GLOSSARY
+------------------------------------------------------------------------------------------
+
+ Broker            Kafka server storing messages
+ Topic             named, ordered log of messages
+ Partition         sub-log of a topic; order is guaranteed inside one partition
+ Offset            position of a message in a partition
+ Producer          writes messages      Consumer   reads messages
+ Consumer group    consumers sharing work; different groups each get all messages
+ Key               value used to choose the partition (we use the event id)
+ Bootstrap server  the first address a client contacts (127.0.0.1:9092)
+ Advertised listener  the address Kafka tells clients to use afterwards
+ KRaft             Kafka without ZooKeeper
+ Replay            re-reading old messages to rebuild state
+ Idempotent        safe to run twice (setup_topics, alerts after restart)
+ Debounce          wait for a burst to end before acting
+ Hysteresis        different thresholds up/down to prevent flicker
+ Pure function     output depends only on inputs, no side effects
+ Schema / envelope agreed message format / metadata wrapper around the data
+ Stale             too old to trust (estimate older than 15 min)
+ IANA time zone    named zone like Africa/Casablanca with its full offset history
+ UTC               the reference clock without daylight saving
+ WAL (SQLite)      write-ahead log mode: readers don't block the writer
+ Upsert            insert, or update if it already exists
+ CI                continuous integration: tests run automatically on every push
+ venv              private Python environment for this project
+ Docker Compose    file describing containers to start together
+
+
+------------------------------------------------------------------------------------------
+PART 16 - LIKELY JURY QUESTIONS (with short answers)
+------------------------------------------------------------------------------------------
+
+ Q: Why Kafka and not a simple database or a script?
+ A: Several sources produce changing data at different speeds. Kafka decouples them, lets
+    independent consumers read the same events (engine + route poller), and lets the engine
+    rebuild its state by replaying the log after a restart. For one user a script would work;
+    Kafka makes the system extensible without rewriting it.
+
+ Q: What happens if the engine crashes?
+ A: Restart it: it re-reads the topics from the beginning, rebuilds memory, and thanks to the
+    last alerted status in SQLite it does not resend alerts.
+
+ Q: How do you avoid duplicate alerts?
+ A: Alert only on status change; last alerted status persisted in SQLite; decisions debounced;
+    3-minute hysteresis against flicker. All covered by tests.
+
+ Q: How do you handle time zones and daylight saving?
+ A: Every timestamp is timezone-aware, zones are IANA names, arithmetic is in UTC.
+    Tested on a real clock-change night.
+
+ Q: Is the data real?
+ A: Each value has a label. Car/walk/bike times are real routing estimates without live
+    traffic; bus uses the user's usual time because Marrakech publishes no bus feed;
+    the demo is simulated and clearly marked.
+
+ Q: Why does Streamlit read SQLite instead of Kafka?
+ A: Streamlit reruns the script on every refresh; consuming Kafka there would read
+    messages unpredictably. One stable consumer, one simple read-only table.
+
+ Q: Why rules and not machine learning?
+ A: The decision must be explainable and deterministic ("leave by 08:32 because...").
+    There is no labeled data to learn from yet. Rules are testable line by line.
+
+ Q: How would you scale it to many users?
+ A: Key messages by user+event, more partitions, several engine instances in the same
+    consumer group (Kafka splits partitions between them), a real database instead of SQLite.
+
+ Q: What would you improve first?
+ A: Live traffic source, Google Calendar read-only, notifications as a new consumer of
+    commute-alerts.
+
+==========================================================================================
+  END
+==========================================================================================
