@@ -9,7 +9,7 @@ with an explanation and an honest label on how trustworthy the data is.
 leave_by = event_start - travel_time - safety_buffer
 ```
 
-| Status | When |
+| Status | When | 
 |---|---|
 | **on time** | now is before `leave_by` |
 | **at risk** | now is at/after `leave_by` (you are using your buffer), or the data is stale / the trip is cancelled |
