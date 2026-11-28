@@ -8,7 +8,7 @@ with an explanation and an honest label on how trustworthy the data is.
 ```
 leave_by = event_start - travel_time - safety_buffer
 ```
-
+ 
 | Status | When |  
 |---|---|
 | **on time** | now is before `leave_by` |
